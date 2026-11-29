@@ -38,6 +38,7 @@ WRITER_TOKEN_SCOPE = {
     'repositories': 'daana',
     'permission-contents': 'write',
 }
+TAP_TOKEN_SCOPE = dict(WRITER_TOKEN_SCOPE, repositories='homebrew-tap')
 DOCS_TOKEN_SCOPE = {
     'app-id': '${{ vars.DOCS_DISPATCH_APP_ID }}',
     'private-key': '${{ secrets.DOCS_DISPATCH_APP_PRIVATE_KEY }}',
@@ -46,6 +47,7 @@ DOCS_TOKEN_SCOPE = {
     'permission-actions': 'write',
 }
 PUBLISH_ONLY = "inputs.mode == 'publish'"
+CONFIRMED_PUBLISH = "!cancelled() && inputs.mode == 'publish' && steps.publish.outcome == 'success'"
 REQUIRED_CHECK = 'Publisher tests'
 # The same reviewed pins as the source repository's release workflows.
 PINS = {
@@ -114,8 +116,9 @@ def guard_shape(doc):
 
 def guard_order(doc):
     ids = [s.get('id') for s in doc['jobs']['publish']['steps']]
-    assert ids == ['checkout', 'preflight', 'reader-token', 'fetch', 'app-token', 'publish', 'docs-token', 'docs', 'receipt'], \
-        'preflight, then the reader, then fetch and verify, then the publisher token right before publishing, then the docs: ' + str(ids)
+    assert ids == ['checkout', 'preflight', 'reader-token', 'fetch', 'app-token', 'publish', 'docs-token', 'docs',
+                   'tap-token', 'homebrew', 'receipt'], \
+        'preflight, then the reader, then fetch and verify, then the publisher token right before publishing, then the docs and Homebrew: ' + str(ids)
 
 
 def guard_credentials(doc):
@@ -124,30 +127,33 @@ def guard_credentials(doc):
         for name in re.findall(r'(?:secrets|vars)\.([A-Z_]+)', text):
             found.setdefault(name, []).append('.'.join(map(str, where)))
     reader, writer, docs = index(doc, 'reader-token'), index(doc, 'app-token'), index(doc, 'docs-token')
+    tap = index(doc, 'tap-token')
     preflight = index(doc, 'preflight')
     assert found == {
         'RELEASE_REQUIRED_REVIEWER': [f'jobs.publish.steps.{preflight}.env.RELEASE_REQUIRED_REVIEWER'],
         'RELEASE_READER_APP_ID': [f'jobs.publish.steps.{reader}.with.app-id'],
         'RELEASE_READER_PRIVATE_KEY': [f'jobs.publish.steps.{reader}.with.private-key'],
-        'RELEASE_APP_ID': [f'jobs.publish.steps.{writer}.with.app-id'],
-        'RELEASE_APP_PRIVATE_KEY': [f'jobs.publish.steps.{writer}.with.private-key'],
+        'RELEASE_APP_ID': [f'jobs.publish.steps.{writer}.with.app-id', f'jobs.publish.steps.{tap}.with.app-id'],
+        'RELEASE_APP_PRIVATE_KEY': [f'jobs.publish.steps.{writer}.with.private-key', f'jobs.publish.steps.{tap}.with.private-key'],
         'DOCS_DISPATCH_APP_ID': [f'jobs.publish.steps.{docs}.with.app-id'],
         'DOCS_DISPATCH_APP_PRIVATE_KEY': [f'jobs.publish.steps.{docs}.with.private-key'],
     }, 'each key and ID is read only by its own token step: ' + str(found)
     assert set(found) == WORKFLOW_CREDENTIALS, 'the workflow reads exactly the publisher credential names'
-    assert all(step(doc, name)['uses'] == APP_TOKEN for name in ('reader-token', 'app-token', 'docs-token')), \
+    assert all(step(doc, name)['uses'] == APP_TOKEN for name in ('reader-token', 'app-token', 'docs-token', 'tap-token')), \
         'create-github-app-token pinned by SHA'
     assert step(doc, 'reader-token')['with'] == READER_TOKEN_SCOPE, \
         'the reader token: the source repository only, Actions read only'
     assert step(doc, 'app-token')['with'] == WRITER_TOKEN_SCOPE, \
         'the publisher token: this repository only, Contents write only'
+    assert step(doc, 'tap-token')['with'] == TAP_TOKEN_SCOPE, 'the tap token: tap only, Contents write only'
     assert step(doc, 'docs-token')['with'] == DOCS_TOKEN_SCOPE, \
         'the docs token: the source repository only, Actions write only'
     uses = {name: ['.'.join(map(str, w)) for w, t in strings(doc) if f'steps.{name}.outputs.token' in t]
-            for name in ('reader-token', 'app-token', 'docs-token')}
+            for name in ('reader-token', 'app-token', 'docs-token', 'tap-token')}
     assert uses == {'reader-token': [f'jobs.publish.steps.{index(doc, "fetch")}.env.READER_TOKEN'],
                     'app-token': [f'jobs.publish.steps.{index(doc, "publish")}.env.PUBLISH_TOKEN'],
-                    'docs-token': [f'jobs.publish.steps.{index(doc, "docs")}.env.DOCS_TOKEN']}, \
+                    'docs-token': [f'jobs.publish.steps.{index(doc, "docs")}.env.DOCS_TOKEN'],
+                    'tap-token': [f'jobs.publish.steps.{index(doc, "homebrew")}.env.TAP_TOKEN']}, \
         'each minted token reaches only its own step: ' + str(uses)
     github_token = ['.'.join(map(str, w)) for w, t in strings(doc) if 'github.token' in t or 'secrets.GITHUB_TOKEN' in t]
     assert github_token == [f'jobs.publish.steps.{preflight}.env.PREFLIGHT_TOKEN'], 'GITHUB_TOKEN is used only to read the environment'
@@ -174,6 +180,13 @@ def guard_commands(doc):
     env = dict(step(doc, 'docs')['env'])
     env.pop('DOCS_TOKEN')
     assert env == {'RELEASE_TAG': inputs['RELEASE_TAG'], 'MODE': inputs['MODE']}, 'docs gets the tag and the mode'
+    assert step(doc, 'homebrew')['run'] == ('python3 -I -B .github/scripts/publish.py homebrew '
+                                           '--tag "$RELEASE_TAG" --mode "$MODE" '
+                                           '--bundle "$RUNNER_TEMP/bundle" --receipt "$RUNNER_TEMP/publish-receipt.json" '
+                                           '--out "$RUNNER_TEMP/homebrew/Formula/daana.rb" --commit'), 'commit the Homebrew formula'
+    env = dict(step(doc, 'homebrew')['env'])
+    env.pop('TAP_TOKEN')
+    assert env == {'RELEASE_TAG': inputs['RELEASE_TAG'], 'MODE': inputs['MODE']}, 'Homebrew gets the same tag and mode'
     checkout = step(doc, 'checkout')
     assert checkout['with'] == {'persist-credentials': False}, 'checkout keeps no credential'
 
@@ -195,6 +208,13 @@ def guard_docs(doc):
         'the docs step is bounded above publish.py\'s own deadlines (2 + 20 + 5 minutes and the request timeouts)'
     assert job.get('timeout-minutes') >= 30 + 40, 'the job leaves the publish its 30 minutes, plus the docs step'
 
+
+def guard_homebrew(doc):
+    for step_id in ('tap-token', 'homebrew'):
+        assert step(doc, step_id).get('if') == CONFIRMED_PUBLISH, f'{step_id}: confirmed publish only'
+    assert step(doc, 'tap-token').get('continue-on-error') is True, 'mint failure reaches the receipt and retry command'
+    assert not step(doc, 'homebrew').get('continue-on-error'), 'tap failure fails the job'
+    assert step(doc, 'homebrew').get('timeout-minutes') == 4, 'the tap step is bounded'
 
 def guard_pinned(doc, raw):
     for job in doc['jobs'].values():
@@ -226,12 +246,13 @@ def guard_tests_workflow(doc):
         if 'uses' in s:
             assert s['uses'].startswith('actions/'), 'every allowed action is created by GitHub: ' + s['uses']
     runs = '\n'.join(s.get('run', '') for s in job['steps'])
+    assert '.github/tests/homebrew-tests.py' in runs, 'the required check runs the Homebrew tests'
     for line in runs.splitlines():
         if 'pip install' in line:
             assert line.strip().endswith('pip install --require-hashes -r .github/tests/requirements.txt'), 'pip installs only hashed requirements'
 
 
-GUARDS = [guard_shape, guard_order, guard_credentials, guard_commands, guard_receipt, guard_docs]
+GUARDS = [guard_shape, guard_order, guard_credentials, guard_commands, guard_receipt, guard_docs, guard_homebrew]
 
 
 def find(doc, step_id):
@@ -278,6 +299,15 @@ MUTATIONS = [
     (guard_credentials, lambda d: find(d, 'docs')['env'].update(KEY='${{ secrets.DOCS_DISPATCH_APP_PRIVATE_KEY }}'), 'each key and ID is read only by its own token step'),
     (guard_commands, lambda d: find(d, 'docs').update(run=find(d, 'docs')['run'].replace('--mode "$MODE"', '--mode publish')), 'deploy the docs of this release'),
     (guard_commands, lambda d: find(d, 'docs')['env'].update(MODE='publish'), 'docs gets the tag and the mode'),
+    (guard_homebrew, lambda d: find(d, 'tap-token').update({'if': PUBLISH_ONLY}), 'tap-token: confirmed publish only'),
+    (guard_homebrew, lambda d: find(d, 'homebrew').update({'if': 'always()'}), 'homebrew: confirmed publish only'),
+    (guard_homebrew, lambda d: find(d, 'tap-token').pop('continue-on-error'), 'mint failure reaches'),
+    (guard_homebrew, lambda d: find(d, 'homebrew').update({'continue-on-error': True}), 'tap failure fails'),
+    (guard_homebrew, lambda d: find(d, 'homebrew').pop('timeout-minutes'), 'the tap step is bounded'),
+    (guard_credentials, lambda d: find(d, 'tap-token')['with'].update(repositories='daana,homebrew-tap'), 'the tap token: tap only'),
+    (guard_credentials, lambda d: find(d, 'homebrew')['env'].update(TAP_TOKEN='${{ steps.app-token.outputs.token }}'), 'each minted token'),
+    (guard_commands, lambda d: find(d, 'homebrew').update(run=find(d, 'homebrew')['run'].removesuffix(' --commit')), 'commit the Homebrew formula'),
+    (guard_commands, lambda d: find(d, 'homebrew')['env'].update(MODE='publish'), 'Homebrew gets the same tag and mode'),
 ]
 
 
@@ -310,6 +340,7 @@ class WorkflowTests(unittest.TestCase):
         guard_tests_workflow(doc)
         guard_pinned(doc, TESTS.read_text())
         for mutate, reason in ((lambda d: d['on'].update(pull_request_target={}), 'pull requests only'),
+                               (lambda d: d['jobs']['test']['steps'][-1].update(run=''), 'the required check runs the Homebrew tests'),
                                (lambda d: d['jobs']['test'].update({'if': 'github.event.pull_request.head.repo.full_name == github.repository'}),
                                 'a required check has no job-level if'),
                                (lambda d: d['jobs'].update(other={'if': 'false', 'runs-on': 'ubuntu-latest', 'permissions': {}, 'steps': []}),

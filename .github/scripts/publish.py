@@ -49,16 +49,25 @@ Nothing is built here. Standard library only.
       Read a release by ID. --delete-draft deletes it only while it is still a
       draft of TAG; a published release is never deleted. Token: PUBLISH_TOKEN.
 
+  homebrew --tag TAG --mode publish --out FILE
+          [--bundle DIR] [--receipt FILE --commit]
+      Download and verify a public release, then write its deterministic
+      Homebrew formula. With --bundle, use the already verified publish bundle.
+      --commit requires a receipt confirming this tag is public and commits the
+      formula to the tap through the Contents API. Token: TAP_TOKEN. Without
+      --commit this command only writes the local file.
+
 preflight, fetch, publish and docs refuse unless GITHUB_REF is refs/heads/main.
 
 Actions logs of this repository are public. Output is limited to fixed codes,
 asset names, sizes, SHA-256s, numeric IDs and tags: no API response bodies,
-URLs or exception text. The one exception, from docs: its deploy run's URL and
-the manual re-dispatch command, both built from DOCS_DEPLOY, a checked tag and
-the run ID. Exit 0 passes; exit 1 prints `REFUSED <command>: <CODE>`.
+URLs or exception text. The docs deploy run URL and the two follow-up retry
+commands are built from fixed destinations and checked tags and IDs.
+Exit 0 passes; exit 1 prints `REFUSED <command>: <CODE>`.
 """
 import argparse
 import fnmatch
+import importlib.util
 from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
@@ -74,6 +83,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+
+_homebrew_spec = importlib.util.spec_from_file_location('daana_homebrew', Path(__file__).with_name('homebrew.py'))
+homebrew = importlib.util.module_from_spec(_homebrew_spec)
+_homebrew_spec.loader.exec_module(homebrew)
 
 API = 'https://api.github.com'
 MAIN = 'refs/heads/main'
@@ -298,7 +311,8 @@ class GitHub:
             url = f'{self.api}/repos/{self.repo}{url}'
         body = json.dumps(payload).encode() if payload is not None else data
         request = urllib.request.Request(url, data=body, method=method)
-        request.add_unredirected_header('Authorization', f'Bearer {self.token}')
+        if self.token:
+            request.add_unredirected_header('Authorization', f'Bearer {self.token}')
         request.add_header('Accept', 'application/vnd.github+json')
         request.add_header('X-GitHub-Api-Version', '2022-11-28')
         if payload is not None:
@@ -677,6 +691,98 @@ def recover(args, token):
     return f'{state} {args.repo} {args.tag} release {args.release_id}'
 
 
+def homebrew_manual(tag):
+    """The exact hand retry for a formula commit after the release is public."""
+    return (f'python3 -I -B .github/scripts/publish.py homebrew --tag {tag} --mode publish '
+            f'--receipt publish-receipt.json --out {homebrew.FORMULA_PATH} --commit')
+
+
+def homebrew_receipt_ok(receipt, tag):
+    return (docs_receipt_ok(receipt, tag) and receipt.get('repository') == homebrew.RELEASE_REPOSITORY
+            and is_count(receipt.get('prepare_run_id')))
+
+
+def homebrew_assets_match_receipt(assets, receipt):
+    expected = sorted((name, len(data), sha256(data)) for name, data in assets.items())
+    try:
+        recorded = sorted((item['name'], item['size'], item['sha256']) for item in receipt['assets'])
+    except (KeyError, TypeError):
+        return False
+    return expected == recorded
+
+
+def homebrew_command(args, token):
+    """Generate the formula locally, optionally committing it after a confirmed publish."""
+    if args.mode != 'publish':
+        raise Refused('HOMEBREW_REHEARSE')
+    if not TAG.fullmatch(args.tag) or is_rehearsal(args.tag):
+        raise Refused('INPUT_INVALID')
+    receipt = None
+    if args.commit or args.bundle:
+        try:
+            receipt = json.loads(Path(args.receipt).read_text())
+        except (OSError, ValueError, TypeError):
+            pass
+        if not homebrew_receipt_ok(receipt, args.tag):
+            raise Refused('HOMEBREW_NOT_PUBLISHED', tag=args.tag)
+
+    record = {'state': 'started', 'repository': homebrew.TAP_REPOSITORY,
+              'path': homebrew.FORMULA_PATH, 'tag': args.tag}
+    try:
+        if args.commit and not token:
+            raise Refused('HOMEBREW_TAP_TOKEN_UNAVAILABLE')
+        if args.bundle:
+            assets, _, manifest = verify_bundle(args.bundle, args.tag, receipt['prepare_run_id'], 'publish')
+            if manifest['candidate_tag'] != receipt['candidate_tag'] or manifest['tag_commit'] != receipt['tag_commit']:
+                raise Refused('HOMEBREW_BUNDLE_MISMATCH')
+        else:
+            public = GitHub(args.api, homebrew.RELEASE_REPOSITORY, '')
+            try:
+                release = public.request('GET', f'/releases/tags/{args.tag}')
+                assets = homebrew.release_asset_bytes(public, release, args.tag)
+            except ApiError as error:
+                raise Refused('HOMEBREW_PUBLIC_API_FAILED', status=error.status or 0) from None
+            except homebrew.FormulaError:
+                raise Refused('HOMEBREW_PUBLIC_ASSETS_INVALID', tag=args.tag) from None
+        if receipt is not None and not homebrew_assets_match_receipt(assets, receipt):
+            raise Refused('HOMEBREW_RECEIPT_ASSETS_MISMATCH')
+        try:
+            candidate = receipt['candidate_tag'] if receipt is not None else None
+            rendered = homebrew.formula_text(args.tag, assets, candidate=candidate)
+            homebrew.write_formula(args.out, rendered)
+        except homebrew.FormulaError:
+            raise Refused('HOMEBREW_FORMULA_INVALID', tag=args.tag) from None
+        except OSError:
+            raise Refused('HOMEBREW_OUTPUT_FAILED') from None
+        if not args.commit:
+            return f'FORMULA {args.tag} {homebrew.FORMULA_PATH}'
+
+        record.update(state='commit-requested', sha256=sha256(rendered.encode('utf-8')))
+        receipt['homebrew'] = record
+        write_receipt(args.receipt, receipt)
+        tap = GitHub(args.api, homebrew.TAP_REPOSITORY, token, timeout=30)
+        try:
+            blob = homebrew.tap_commit(tap, rendered, args.tag)
+        except homebrew.TapUnavailable:
+            raise Refused('HOMEBREW_TAP_MISSING_OR_INACCESSIBLE') from None
+        except homebrew.FormulaError:
+            raise Refused('HOMEBREW_TAP_WRITE_UNCONFIRMED') from None
+        except ApiError as error:
+            code = 'HOMEBREW_TAP_PERMISSION' if error.status in (401, 403, 404) else 'HOMEBREW_TAP_WRITE_UNCONFIRMED'
+            raise Refused(code, status=error.status or 0) from None
+    except Refused as refused:
+        if args.commit:
+            refused.manual = ('Release stays published. Set TAP_TOKEN with tap Contents write, download '
+                              'publish-receipt.json, and retry from the publisher checkout:\n' + homebrew_manual(args.tag))
+            record.update(state='failed', refused=refused.code)
+            receipt['homebrew'] = record
+            write_receipt(args.receipt, receipt)
+        raise
+    record.update(state='committed', blob_sha=blob)
+    write_receipt(args.receipt, receipt)
+    return f'HOMEBREW {args.tag} {homebrew.TAP_REPOSITORY}/{homebrew.FORMULA_PATH} blob={blob}'
+
+
 # --- after a confirmed publish: the source repository's docs deploy ---
 
 def docs_manual(ref, tag):
@@ -939,6 +1045,14 @@ def build_parser():
     fix.add_argument('--release-id', required=True)
     fix.add_argument('--tag', required=True)
     fix.add_argument('--delete-draft', action='store_true')
+    brew = commands.add_parser('homebrew')
+    brew.add_argument('--api', default=API)
+    brew.add_argument('--tag', required=True)
+    brew.add_argument('--mode', required=True)
+    brew.add_argument('--out', type=Path, required=True)
+    brew.add_argument('--bundle', type=Path)
+    brew.add_argument('--receipt', type=Path)
+    brew.add_argument('--commit', action='store_true')
     return parser
 
 
@@ -949,6 +1063,11 @@ def main(argv=None, env=None):
         if args.command == 'recover':
             # An operator's recovery, not a dispatch: its safety is the draft check.
             print(recover(args, env.get('PUBLISH_TOKEN', '')))
+            return 0
+        if args.command == 'homebrew':
+            if args.bundle:
+                require_main(env)
+            print(homebrew_command(args, env.get('TAP_TOKEN', '')))
             return 0
         require_main(env)
         if args.command == 'preflight':

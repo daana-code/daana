@@ -1,0 +1,2 @@
+c4b30146f75e3b109223e3d5e34d84557ebb500cdbb624dae50045569a408aab  daana-cli_1.0.0-rc.6_linux_amd64.tar.gz
+f32d6cd32a05f22068ee508065e2a95ba1b4b9f8e6a451968ff4bae117ea110b  daana-cli_1.0.0-rc.6_linux_arm64.tar.gz

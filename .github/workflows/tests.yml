@@ -29,4 +29,5 @@ jobs:
       - name: Run the tests
         run: |
           "$RUNNER_TEMP/venv/bin/python" -B .github/tests/test_publish.py
+          "$RUNNER_TEMP/venv/bin/python" -B .github/tests/homebrew-tests.py
           "$RUNNER_TEMP/venv/bin/python" -B .github/tests/test_workflow.py
