@@ -1,10 +1,12 @@
 """Homebrew generation and post-publish behavior, with no network writes."""
 import base64
+import gzip
 import io
 import json
 import os
 import re
 import shutil
+import struct
 import tarfile
 import unittest
 from hashlib import sha1
@@ -19,7 +21,27 @@ RC6 = 'v1.0.0-rc.6'
 TAP = publisher.homebrew.TAP_REPOSITORY
 
 
-def release_bundle(tag, candidate, prefix):
+def elf(machine, needs=None):
+    """Minimal ELF64 metadata fixture with a linked version-needs string table."""
+    ident = b'\x7fELF\x02\x01\x01' + bytes(9)
+    header = struct.Struct('<16sHHIQQQIHHHHHH')
+    section = struct.Struct('<IIQQQQIIQQ')
+    if needs is None:
+        return header.pack(ident, 2, machine, 1, 0, 0, 0, 0, header.size, 0, 0, 0, 0, 0) + b'GLIBC_99.99'
+    strings = b'\0libc.so.6\0GLIBC_99.99\0'  # A decoy outside the actual needs entries.
+    aux = []
+    for index, name in enumerate(needs):
+        aux.append(struct.pack('<IHHII', 0, 0, index + 2, len(strings), 16 if index + 1 < len(needs) else 0))
+        strings += name.encode() + b'\0'
+    version_needs = struct.pack('<HHIII', 1, len(aux), 1, 16, 0) + b''.join(aux)
+    sections = header.size + len(strings) + len(version_needs)
+    return (header.pack(ident, 2, machine, 1, 0, 0, sections, 0, header.size, 0, 0, section.size, 3, 0)
+            + strings + version_needs + bytes(section.size)
+            + section.pack(0, 3, 0, 0, header.size, len(strings), 0, 0, 1, 0)
+            + section.pack(0, 0x6ffffffe, 0, 0, header.size + len(strings), len(version_needs), 1, 1, 4, 0))
+
+
+def release_bundle(tag, candidate, prefix, amd64=None):
     """Build actual tiny tarballs containing just the current executable."""
     def replace(files, manifest):
         for name in list(files):
@@ -29,20 +51,28 @@ def release_bundle(tag, candidate, prefix):
                                 ('checksums_darwin.txt', ('darwin_arm64',))):
             lines = []
             for platform in platforms:
-                payload = f'{candidate} {platform}\n'.encode()
+                payload = {
+                    'linux_amd64': amd64 if amd64 is not None else elf(62),
+                    'linux_arm64': elf(183),
+                    'darwin_arm64': f'{candidate} {platform}\n'.encode(),
+                }[platform]
                 archive = io.BytesIO()
                 entry = tarfile.TarInfo('daana')
                 entry.size, entry.mode = len(payload), 0o755
-                with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+                with tarfile.open(fileobj=archive, mode='w') as tar:
                     tar.addfile(entry, io.BytesIO(payload))
                 name = f'{prefix}_{candidate[1:]}_{platform}.tar.gz'
-                data = archive.getvalue()
+                data = gzip.compress(archive.getvalue(), mtime=0)
                 files[f'assets/{name}'] = data
                 lines.append(f'{sha(data)}  {name}\n')
             files[f'assets/{sums}'] = ''.join(lines).encode()
         manifest['files'] = [{'name': name, 'size': len(data), 'sha256': sha(data)}
                              for name, data in sorted(files.items())]
     return bundle_files(tag=tag, candidate=candidate, mutate=replace)
+
+
+def assets_from(files):
+    return {name[7:]: data for name, data in files.items() if name.startswith('assets/')}
 
 
 class Tap:
@@ -91,10 +121,11 @@ class HomebrewTests(Case):
     def test_successive_releases_update_only_from_their_own_verified_manifest(self):
         tap = Tap()
         previous = None
-        for tag, candidate, prefix in [('v1.2.3-rc.2', 'v1.2.3-rc.2', 'daana-cli'),
-                                        ('v2.0.0', 'v2.0.0-rc.4', 'daana')]:
+        for tag, candidate, prefix, amd64, floor in [
+                ('v1.2.3-rc.2', 'v1.2.3-rc.2', 'daana-cli', elf(62, ['GLIBC_2.100', 'GLIBC_2.9']), '2.100'),
+                ('v2.0.0', 'v2.0.0-rc.4', 'daana', elf(62), None)]:
             with self.subTest(tag=tag), self.fake_tap(tap):
-                files = release_bundle(tag, candidate, prefix)
+                files = release_bundle(tag, candidate, prefix, amd64)
                 (self.root / 'receipt.json').unlink(missing_ok=True)
                 status, _, err = self.publish(tag=tag, files=files)
                 self.assertEqual(status, 0, err)
@@ -103,7 +134,7 @@ class HomebrewTests(Case):
                 formula = (self.root / 'Formula/daana.rb').read_text()
                 entries = json.loads(files['bundle-manifest.json'])['files']
                 archives = {entry['name'][7:]: entry['sha256'] for entry in entries if entry['name'].endswith('.tar.gz')}
-                self.assertEqual(re.findall(r'^  version "([^"]+)"$', formula, re.M), [tag[1:]])
+                self.assertNotRegex(formula, r'(?m)^  version "')
                 self.assertEqual(set(re.findall(r'url "([^"]+)"', formula)),
                                  {f'https://github.com/daana-code/daana/releases/download/{tag}/{name}' for name in archives})
                 self.assertEqual(set(re.findall(r'sha256 "([^"]+)"', formula)), set(archives.values()))
@@ -114,6 +145,12 @@ class HomebrewTests(Case):
                 self.assertEqual(base64.b64decode(tap.writes[-1]['content']), formula.encode())
                 self.assertEqual(tap.writes[-1].get('sha'), previous)
                 self.assertEqual(self.receipt()['homebrew']['blob_sha'], tap.blob)
+                self.assertEqual(self.receipt()['homebrew']['glibc_floor'], floor)
+                if floor is None:
+                    self.assertNotIn('GlibcRequirement', formula)
+                else:
+                    self.assertIn(f'MINIMUM_VERSION = "{floor}".freeze', formula)
+                    self.assertIn('depends_on GlibcRequirement', formula)
                 previous = tap.blob
                 writes = len(tap.writes)
                 self.assertEqual(self.formula(tag)[0], 0)
@@ -232,8 +269,8 @@ class HomebrewTests(Case):
         tag = 'v2.0.0-beta.3'
         files = release_bundle(tag, tag, 'daana')
         assets = {name[7:]: data for name, data in files.items() if name.startswith('assets/')}
-        rendered = self.module.homebrew.formula_text(tag, assets)
-        self.assertIn('version "2.0.0-beta.3"', rendered)
+        rendered, _ = self.module.homebrew.formula_text(tag, assets)
+        self.assertNotIn('version "2.0.0-beta.3"', rendered)
         self.assertIn('/releases/download/v2.0.0-beta.3/', rendered)
         with patch.object(self.module, 'GitHub') as client:
             self.assertCode(self.formula(tag + '-rehearsal.1', commit=False, bundle=False), 'INPUT_INVALID')
@@ -244,13 +281,48 @@ class HomebrewTests(Case):
         with self.assertRaisesRegex(self.module.homebrew.FormulaError, 'unsupported release tag'):
             self.module.homebrew.formula_text(rehearsal, assets)
 
+    def test_formula_version_overrides_only_lossy_url_inference(self):
+        for version, explicit in [('1.2.3-rc.6', False), ('1.2.3-rc.123', True), ('1.2.3-preview.4', True)]:
+            with self.subTest(version=version):
+                tag = 'v' + version
+                rendered, _ = self.module.homebrew.formula_text(tag, assets_from(release_bundle(tag, tag, 'daana')))
+                versions = re.findall(r'^  version "([^"]+)"$', rendered, re.M)
+                self.assertEqual(versions, [version] if explicit else [])
+
+    def test_glibc_floor_uses_numeric_version_needs_and_ignores_definitions_and_decoys(self):
+        dynamic = elf(62, ['GLIBC_2.10', 'GLIBC_2.2.5', 'GLIBC_2.9', 'GLIBCXX_9.9.9', 'GLIBC_PRIVATE'])
+        self.assertEqual(self.module.homebrew.elf_glibc_floor(dynamic, 62), '2.10')
+        self.assertIsNone(self.module.homebrew.elf_glibc_floor(elf(183), 183))
+        self.assertIsNone(self.module.homebrew.elf_glibc_floor(elf(62), 62))
+
+    def test_elf_with_stripped_required_version_metadata_refuses(self):
+        header = bytearray(elf(62)[:64])
+        struct.pack_into('<Q', header, 32, 64)  # e_phoff
+        struct.pack_into('<HH', header, 54, 56, 1)  # e_phentsize, e_phnum
+        dynamic = struct.pack('<qQqQ', 0x6ffffffe, 1, 0, 0)  # DT_VERNEED, DT_NULL
+        program = struct.pack('<IIQQQQQQ', 2, 0, 120, 0, 0, len(dynamic), len(dynamic), 8)
+        with self.assertRaisesRegex(self.module.homebrew.FormulaError, 'section is missing'):
+            self.module.homebrew.elf_glibc_floor(header + program + dynamic, 62)
+
+    def test_bad_elf_keeps_the_release_public_and_never_writes_the_tap(self):
+        tag = 'v1.2.3-rc.2'
+        binary = elf(62, ['GLIBC_2.38'])[:-1]
+        self.assertEqual(self.publish(tag=tag, files=release_bundle(tag, tag, 'daana', binary))[0], 0)
+        with patch.object(self.module, 'GitHub') as client:
+            result = self.formula(tag)
+            self.assertCode(result, 'HOMEBREW_FORMULA_INVALID')
+            self.assertIn(self.module.homebrew_manual(tag), result[2])
+            client.assert_not_called()
+        self.assertTrue(self.receipt()['published'])
+        self.assertFalse((self.root / 'Formula/daana.rb').exists())
+
     def test_rc6_reference_uses_exact_published_urls_and_digests(self):
         release = json.loads((FIXTURES / 'rc6-release.json').read_text())
         sums = {name: (FIXTURES / f'rc6-{fixture}').read_bytes()
                 for name, fixture in [('checksums.txt', 'checksums.txt'), ('checksums_darwin.txt', 'checksums-darwin.txt')]}
         archives = self.module.homebrew.supported_archives(RC6, [asset['name'] for asset in release['assets']])
         checksums = self.module.homebrew.parse_checksums(sums)
-        rendered = self.module.homebrew.render_formula(RC6, archives, checksums)
+        rendered = self.module.homebrew.render_formula(RC6, archives, checksums, '2.38')
         self.assertEqual(rendered.encode(), (FIXTURES / 'rc6-daana.rb').read_bytes())
         self.assertEqual(set(re.findall(r'/releases/download/[^"]+', rendered)),
                          {asset['browser_download_url'].split('daana-code/daana')[1]
@@ -275,6 +347,12 @@ class HomebrewTests(Case):
             self.assertEqual(status, 0, err)
             client.assert_called_once_with(self.fake.base, 'daana-code/daana', '')
         self.assertEqual((self.root / 'Formula/daana.rb').read_bytes(), (FIXTURES / 'rc6-daana.rb').read_bytes())
+        for asset in release['assets']:
+            name = asset['name']
+            for platform, machine, floor in [('linux_amd64', 62, '2.38'), ('linux_arm64', 183, None)]:
+                if name.endswith(f'_{platform}.tar.gz'):
+                    binary = self.module.homebrew.archive_binary((capture / name).read_bytes())
+                    self.assertEqual(self.module.homebrew.elf_glibc_floor(binary, machine), floor, platform)
 
 
 class HomebrewMutations(unittest.TestCase):
@@ -324,6 +402,16 @@ class HomebrewMutations(unittest.TestCase):
              'test_successive_releases_update_only_from_their_own_verified_manifest'),
             ('    bin.install "daana"', '    bin.install "daana", "daana-cli"',
              'test_successive_releases_update_only_from_their_own_verified_manifest'),
+            ("'' if VERSION_FROM_URL.fullmatch(version) else", "'' if False else",
+             'test_formula_version_overrides_only_lossy_url_inference'),
+            ("'' if VERSION_FROM_URL.fullmatch(version) else", "'' if True else",
+             'test_formula_version_overrides_only_lossy_url_inference'),
+            ("map(str, max(versions))", "map(str, min(versions))",
+             'test_glibc_floor_uses_numeric_version_needs_and_ignores_definitions_and_decoys'),
+            ("        return None\n    if len(needs) != 1:", "        return '2.38'\n    if len(needs) != 1:",
+             'test_glibc_floor_uses_numeric_version_needs_and_ignores_definitions_and_decoys'),
+            ("GLIBC_REQUIREMENT.format(floor=floor) if floor is not None else ''",
+             "GLIBC_REQUIREMENT.format(floor=floor)", 'test_successive_releases_update_only_from_their_own_verified_manifest'),
         ]:
             with self.subTest(guard=old):
                 self.assertEqual(source.count(old), 1)

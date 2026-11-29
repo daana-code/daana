@@ -748,7 +748,8 @@ def homebrew_command(args, token):
             raise Refused('HOMEBREW_RECEIPT_ASSETS_MISMATCH')
         try:
             candidate = receipt['candidate_tag'] if receipt is not None else None
-            rendered = homebrew.formula_text(args.tag, assets, candidate=candidate)
+            rendered, floor = homebrew.formula_text(args.tag, assets, candidate=candidate)
+            record['glibc_floor'] = floor
             homebrew.write_formula(args.out, rendered)
         except homebrew.FormulaError:
             raise Refused('HOMEBREW_FORMULA_INVALID', tag=args.tag) from None
@@ -1067,7 +1068,7 @@ def main(argv=None, env=None):
         if args.command == 'homebrew':
             if args.bundle:
                 require_main(env)
-            print(homebrew_command(args, env.get('TAP_TOKEN', '')))
+            print(homebrew_command(args, env.get('TAP_TOKEN', '') if args.commit else ''))
             return 0
         require_main(env)
         if args.command == 'preflight':

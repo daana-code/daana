@@ -152,6 +152,7 @@ jobs:
           repositories: homebrew-tap
           permission-contents: write
 
+      # The receipt records the measured Linux AMD64 glibc floor and the tap blob.
       - name: Commit the Homebrew formula
         id: homebrew
         if: "!cancelled() && inputs.mode == 'publish' && steps.publish.outcome == 'success'"

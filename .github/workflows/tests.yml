@@ -26,7 +26,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --require-hashes -r .github/tests/requirements.txt
 
-      - name: Run the tests
+      - name: Run publisher, Homebrew and workflow tests
         run: |
           "$RUNNER_TEMP/venv/bin/python" -B .github/tests/test_publish.py
           "$RUNNER_TEMP/venv/bin/python" -B .github/tests/homebrew-tests.py
