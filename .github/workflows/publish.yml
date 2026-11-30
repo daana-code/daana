@@ -10,6 +10,8 @@ name: Publish a release
 # repository's docs deploy, waits for it and checks the docs site shows the
 # tag. A failure there leaves the release published and names the manual
 # re-dispatch.
+# A confirmed publish also updates the Homebrew tap. The two follow-ups run
+# independently and both leave the public release intact.
 #
 # Actions logs here are public: publish.py prints only fixed codes, asset
 # names, sizes, SHA-256s, numeric IDs and tags.
@@ -135,6 +137,31 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           MODE: ${{ inputs.mode }}
         run: python3 -I -B .github/scripts/publish.py docs --tag "$RELEASE_TAG" --mode "$MODE" --receipt "$RUNNER_TEMP/publish-receipt.json"
+
+      # Separate installation token. If minting fails, the next step records
+      # the failure and prints a retry without entering the publish step again.
+      - name: Mint the tap token
+        id: tap-token
+        if: "!cancelled() && inputs.mode == 'publish' && steps.publish.outcome == 'success'"
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: daana-code
+          repositories: homebrew-tap
+          permission-contents: write
+
+      # The receipt records the measured Linux AMD64 glibc floor and the tap blob.
+      - name: Commit the Homebrew formula
+        id: homebrew
+        if: "!cancelled() && inputs.mode == 'publish' && steps.publish.outcome == 'success'"
+        timeout-minutes: 4
+        env:
+          TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          MODE: ${{ inputs.mode }}
+        run: python3 -I -B .github/scripts/publish.py homebrew --tag "$RELEASE_TAG" --mode "$MODE" --bundle "$RUNNER_TEMP/bundle" --receipt "$RUNNER_TEMP/publish-receipt.json" --out "$RUNNER_TEMP/homebrew/Formula/daana.rb" --commit
 
       # Written before the first upload, so a failure names exactly its draft.
       - name: Keep the publish receipt

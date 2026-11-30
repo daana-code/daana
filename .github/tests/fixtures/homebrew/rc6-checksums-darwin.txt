@@ -1,0 +1,1 @@
+1c5e7d5f5dd0d88c7579a244c8e4608255245eb9b58f75409fe059bdb3330d71  daana-cli_1.0.0-rc.6_darwin_arm64.tar.gz
